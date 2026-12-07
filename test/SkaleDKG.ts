@@ -36,6 +36,7 @@ import {getPublicKey, getValidatorIdSignature} from "./tools/signatures";
 import {stringKeccak256} from "./tools/hashes";
 import {schainParametersType, SchainType} from "./tools/types";
 import {fastBeforeEach} from "./tools/mocha";
+import {ec} from "elliptic";
 
 chai.should();
 chai.use(chaiAsPromised);
@@ -314,6 +315,33 @@ describe("SkaleDKG", () => {
         let schainName = "";
         const delegatedAmount = 1e7;
 
+        const secretKeyContributions16 = Array.from({length: 16}, () => encryptedSecretKeyContributions[0][0]);
+        const verificationVector16 = Array.from({length: 11}, (_, i) => verificationVectors[i % 2][0]);
+
+        // the first points of the verification vector are moved to the end of the shares,
+        // 3 points make 4 shares and abi.encodePacked sees the same bytes
+        const reCut = (pointsToMove: number) => {
+            const words = verificationVector16.slice(0, pointsToMove)
+                .flatMap(point => [point.x.a, point.x.b, point.y.a, point.y.b])
+                .map(word => ethers.toBeHex(word, 32));
+            const movedShares: {share: string, publicKey: [string, string]}[] = [];
+            for (let i = 0; i < words.length; i += 3) {
+                movedShares.push({publicKey: [words[i], words[i + 1]], share: words[i + 2]});
+            }
+            return {
+                shares: [...secretKeyContributions16, ...movedShares],
+                vector: verificationVector16.slice(pointsToMove)
+            };
+        };
+
+        it("should hash a re-cut of the data differently", async () => {
+            for (const cut of [3, 6, 9]) {
+                const {shares, vector} = reCut(cut);
+                (await skaleDKG.hashData(shares, vector))
+                    .should.not.be.equal(await skaleDKG.hashData(secretKeyContributions16, verificationVector16));
+            }
+        });
+
         fastBeforeEach(async () => {
             validatorsPublicKey = [getPublicKey(nodeAddress1), getPublicKey(nodeAddress2)];
 
@@ -532,24 +560,32 @@ describe("SkaleDKG", () => {
 
             it("should rejected broadcast with incorrect rotation counter", async () => {
                 const incorrectRotationCounter = 1;
-                await skaleDKG.connect(validators[0].nodeAddress).broadcast(
-                    stringKeccak256(schainName),
-                    0,
-                    verificationVectors[indexes[0]],
-                    encryptedSecretKeyContributions[indexes[0]],
-                    incorrectRotationCounter
-                ).should.be.eventually.rejectedWith("Incorrect rotation counter");
+                await expect(
+                    skaleDKG.connect(validators[0].nodeAddress).broadcast(
+                        stringKeccak256(schainName),
+                        0,
+                        verificationVectors[indexes[0]],
+                        encryptedSecretKeyContributions[indexes[0]],
+                        incorrectRotationCounter
+                    )
+                ).to.be.revertedWithCustomError(
+                    await ethers.getContractFactory("SkaleDkgBroadcast"),
+                    "IncorrectRotationCounter"
+                ).withArgs(incorrectRotationCounter, 0);
             });
 
             it("should rejected broadcast data from 2 node with incorrect sender", async () => {
                 const rotation = await nodeRotation.getRotation(stringKeccak256(schainName));
-                await skaleDKG.connect(validators[0].nodeAddress).broadcast(
-                    stringKeccak256(schainName),
-                    1,
-                    verificationVectors[indexes[1]],
-                    encryptedSecretKeyContributions[indexes[1]],
-                    rotation.rotationCounter
-                ).should.be.eventually.rejectedWith("Node does not exist for message sender");
+                await expect(
+                        skaleDKG.connect(validators[0].nodeAddress).broadcast(
+                        stringKeccak256(schainName),
+                        1,
+                        verificationVectors[indexes[1]],
+                        encryptedSecretKeyContributions[indexes[1]],
+                        rotation.rotationCounter
+                    )
+                ).to.be.revertedWithCustomError(skaleDKG, "SenderIsNotNodeOwner")
+                    .withArgs(validators[0].nodeAddress, 1);
             });
 
             it("should rejected early complaint after missing broadcast", async () => {
@@ -583,13 +619,42 @@ describe("SkaleDKG", () => {
                     1,
                 );
                 resComplaint.should.be.false;
-                const complaint = await skaleDKG.connect(validators[0].nodeAddress).complaint(
+                await expect(skaleDKG.connect(validators[0].nodeAddress).complaint(
                     stringKeccak256(schainName),
                     0,
                     1
+                )).to.be.revertedWithCustomError(
+                    await ethers.getContractFactory("SkaleDkgComplaint"),
+                    "ComplaintSentTooEarly"
                 );
-                await expect(complaint).to.emit(skaleDKG, "ComplaintError").withArgs("Complaint sent too early");
-                await reimbursed(complaint);
+            });
+
+            it("should not let a node drain the schain wallet with rejected complaints", async () => {
+                const schainHash = stringKeccak256(schainName);
+                const attacker = validators[0].nodeAddress;
+                const rotation = await nodeRotation.getRotation(schainHash);
+                await skaleDKG.connect(attacker).broadcast(
+                    schainHash,
+                    0,
+                    verificationVectors[indexes[0]],
+                    encryptedSecretKeyContributions[indexes[0]],
+                    rotation.rotationCounter
+                );
+                const schainBalanceBefore = await wallets.getSchainBalance(schainHash);
+                const attackerBalanceBefore = await ethers.provider.getBalance(attacker.address);
+
+                // The refund scales with tx.gasprice, which the attacker chooses
+                const gasPrice = ethers.parseUnits("100000", "gwei");
+                for (let i = 0; i < 10; ++i) {
+                    await expect(skaleDKG.connect(attacker).complaint(schainHash, 0, 1, {gasPrice}))
+                        .to.be.revertedWithCustomError(
+                            await ethers.getContractFactory("SkaleDkgComplaint"),
+                            "ComplaintSentTooEarly"
+                        );
+                }
+
+                (await wallets.getSchainBalance(schainHash)).should.be.equal(schainBalanceBefore);
+                (await ethers.provider.getBalance(attacker.address)).should.be.at.most(attackerBalanceBefore);
             });
 
             it("should send complaint after missing broadcast", async () => {
@@ -713,13 +778,14 @@ describe("SkaleDKG", () => {
                 );
                 res.should.be.false;
 
-                const complaint = await skaleDKG.connect(validators[0].nodeAddress).complaint(
+                await expect(skaleDKG.connect(validators[0].nodeAddress).complaint(
                     stringKeccak256(schainName),
                     0,
                     1
-                );
-                await expect(complaint).to.emit(skaleDKG, "ComplaintError").withArgs("Has already sent alright");
-                await reimbursed(complaint);
+                )).to.be.revertedWithCustomError(
+                    await ethers.getContractFactory("SkaleDkgComplaint"),
+                    "NodeHasSentAlright"
+                ).withArgs(stringKeccak256(schainName), 0);
 
                 await skipTime(1800);
                 res = await skaleDKG.connect(validators[0].nodeAddress).isComplaintPossible(
@@ -772,13 +838,18 @@ describe("SkaleDKG", () => {
                     );
                     res.should.be.false;
                     // Simulate front-running complaint
-                    await skaleDKG.connect(validators[1].nodeAddress).broadcast(
-                        stringKeccak256(schainName),
-                        1,
-                        verificationVectors[indexes[1]],
-                        encryptedSecretKeyContributions[indexes[1]],
-                        rotation.rotationCounter
-                    ).should.be.rejectedWith("Incorrect time for broadcast");
+                    await expect(
+                        skaleDKG.connect(validators[1].nodeAddress).broadcast(
+                            stringKeccak256(schainName),
+                            1,
+                            verificationVectors[indexes[1]],
+                            encryptedSecretKeyContributions[indexes[1]],
+                            rotation.rotationCounter
+                        )
+                    ).to.be.revertedWithCustomError(
+                        await ethers.getContractFactory("SkaleDkgBroadcast"),
+                        "IncorrectTimeForBroadcast"
+                    );
                     await skaleDKG.connect(validators[0].nodeAddress).complaint(
                         stringKeccak256(schainName),
                         0,
@@ -817,10 +888,15 @@ describe("SkaleDKG", () => {
                     );
                     res.should.be.false;
                     // Simulate front-running complaint
-                    await skaleDKG.connect(validators[1].nodeAddress).alright(
-                        stringKeccak256(schainName),
-                        1
-                    ).should.be.rejectedWith("Incorrect time for alright");
+                    await expect(
+                        skaleDKG.connect(validators[1].nodeAddress).alright(
+                            stringKeccak256(schainName),
+                            1
+                        )
+                    ).to.be.revertedWithCustomError(
+                        await ethers.getContractFactory("SkaleDkgAlright"),
+                        "IncorrectTimeForAlright"
+                    );
                     await skaleDKG.connect(validators[0].nodeAddress).complaint(
                         stringKeccak256(schainName),
                         0,
@@ -867,12 +943,17 @@ describe("SkaleDKG", () => {
                     );
                     res.should.be.false;
                     // Simulate front-running complaint
-                    await skaleDKG.connect(validators[0].nodeAddress).response(
-                        stringKeccak256(schainName),
-                        0,
-                        secretNumbers[indexes[0]],
-                        multipliedShares[indexes[0]]
-                    ).should.be.rejectedWith("Incorrect time for response");
+                    await expect(
+                        skaleDKG.connect(validators[0].nodeAddress).response(
+                            stringKeccak256(schainName),
+                            0,
+                            secretNumbers[indexes[0]],
+                            multipliedShares[indexes[0]]
+                        )
+                    ).to.be.revertedWithCustomError(
+                        await ethers.getContractFactory("SkaleDkgResponse"),
+                        "IncorrectTimeForResponse"
+                    );
                     await skaleDKG.connect(validators[1].nodeAddress).complaint(
                         stringKeccak256(schainName),
                         1,
@@ -1018,10 +1099,13 @@ describe("SkaleDKG", () => {
                 });
 
                 it("should not send alright from 2 node with incorrect sender", async () => {
-                    await skaleDKG.connect(validators[0].nodeAddress).alright(
-                        stringKeccak256(schainName),
-                        1
-                    ).should.be.eventually.rejectedWith("Node does not exist for message sender");
+                    await expect(
+                        skaleDKG.connect(validators[0].nodeAddress).alright(
+                            stringKeccak256(schainName),
+                            1
+                        )
+                    ).to.be.revertedWithCustomError(skaleDKG, "SenderIsNotNodeOwner")
+                        .withArgs(validators[0].nodeAddress, 1);
                 });
 
                 it("should catch successful DKG event", async () => {
@@ -1042,6 +1126,24 @@ describe("SkaleDKG", () => {
                     await reimbursed(complaint);
                 });
 
+                it("should charge the complaint refund to the slashed complainer's validator", async () => {
+                    const accusedValidatorId = await validatorService.getValidatorId(validator1.address);
+                    const complainerValidatorId = await validatorService.getValidatorId(validator2.address);
+                    const deposit = ethers.parseEther("1");
+                    await wallets.rechargeValidatorWallet(accusedValidatorId, {value: deposit});
+                    await wallets.rechargeValidatorWallet(complainerValidatorId, {value: deposit});
+
+                    const complaint = await skaleDKG.connect(validators[1].nodeAddress).complaint(
+                        stringKeccak256(schainName),
+                        1,
+                        0
+                    );
+                    await expect(complaint).to.emit(skaleDKG, "BadGuy").withArgs(1);
+
+                    (await wallets.getValidatorBalance(accusedValidatorId)).should.be.equal(deposit);
+                    (await wallets.getValidatorBalance(complainerValidatorId)).should.be.lessThan(deposit);
+                });
+
                 describe("when DKG is successful", () => {
                     fastBeforeEach(async () => {
                         await skaleDKG.connect(validators[0].nodeAddress).alright(stringKeccak256(schainName), 0);
@@ -1053,16 +1155,28 @@ describe("SkaleDKG", () => {
                             stringKeccak256(schainName),
                             0,
                             1
-                        )).to.be.revertedWith("Node does not exist for message sender");
+                        )).to.be.revertedWithCustomError(skaleDKG, "SenderIsNotNodeOwner")
+                            .withArgs(hacker.address, 0);
                         await expect(skaleDKG.connect(hacker).complaintBadData(
                             stringKeccak256(schainName),
                             0,
                             1
-                        )).to.be.revertedWith("Node does not exist for message sender");
+                        )).to.be.revertedWithCustomError(skaleDKG, "SenderIsNotNodeOwner")
+                            .withArgs(hacker.address, 0);
                     })
                 });
 
                 describe("when 2 node sent incorrect complaint", () => {
+                    // complaint data of a newly opened channel, every ComplaintData field must be listed
+                    const openedChannelComplaint = [
+                        ethers.MaxUint256,
+                        ethers.MaxUint256,
+                        0n,
+                        false,
+                        ethers.ZeroHash,
+                        [[0n, 0n], [0n, 0n]]
+                    ];
+
                     fastBeforeEach(async () => {
                         await reimbursed(
                             await skaleDKG.connect(validators[1].nodeAddress).complaintBadData(
@@ -1084,7 +1198,10 @@ describe("SkaleDKG", () => {
                             stringKeccak256(schainName),
                             1,
                             0
-                        )).to.emit(skaleDKG, "ComplaintError").withArgs("The same complaint rejected");
+                        )).to.be.revertedWithCustomError(
+                            await ethers.getContractFactory("SkaleDkgComplaint"),
+                            "SameComplaintRejected"
+                        );
                     });
 
                     it("should send complaint after missing preResponse", async () => {
@@ -1102,6 +1219,8 @@ describe("SkaleDKG", () => {
                         );
                         await expect(complaint).to.emit(skaleDKG, "BadGuy").withArgs(0);
                         await reimbursed(complaint);
+                        (await skaleDKG.complaints(stringKeccak256(schainName)))
+                            .should.be.deep.equal(openedChannelComplaint);
                     });
 
                     it("should send complaint after missing response", async () => {
@@ -1153,20 +1272,30 @@ describe("SkaleDKG", () => {
                         );
                         res.should.be.true;
 
-                        await skaleDKG.connect(validators[0].nodeAddress).response(
-                            stringKeccak256(schainName),
-                            0,
-                            secretNumbers[indexes[0]],
-                            multipliedShares[indexes[0]]
-                        ).should.be.eventually.rejectedWith("Have not submitted pre-response data");
+                        await expect(
+                            skaleDKG.connect(validators[0].nodeAddress).response(
+                                stringKeccak256(schainName),
+                                0,
+                                secretNumbers[indexes[0]],
+                                multipliedShares[indexes[0]]
+                            )
+                        ).to.be.revertedWithCustomError(
+                            await ethers.getContractFactory("SkaleDkgResponse"),
+                            "PreResponseWasNotSubmitted"
+                        ).withArgs(stringKeccak256(schainName));
 
-                        await skaleDKG.connect(validators[0].nodeAddress).preResponse(
-                            stringKeccak256(schainName),
-                            0,
-                            verificationVectors[indexes[0]],
-                            verificationVectorMultiplication[indexes[0]],
-                            badEncryptedSecretKeyContributions[indexes[0]]
-                        ).should.be.eventually.rejectedWith("Broadcasted Data is not correct");
+                        await expect(
+                            skaleDKG.connect(validators[0].nodeAddress).preResponse(
+                                stringKeccak256(schainName),
+                                0,
+                                verificationVectors[indexes[0]],
+                                verificationVectorMultiplication[indexes[0]],
+                                badEncryptedSecretKeyContributions[indexes[0]]
+                            )
+                        ).to.be.revertedWithCustomError(
+                            await ethers.getContractFactory("SkaleDkgPreResponse"),
+                            "BroadcastedDataIsNotCorrect"
+                        ).withArgs(stringKeccak256(schainName));
 
                         await skaleDKG.connect(validators[0].nodeAddress).preResponse(
                             stringKeccak256(schainName),
@@ -1222,6 +1351,101 @@ describe("SkaleDKG", () => {
                             badMultipliedShares[indexes[0]]
                         )).to.emit(skaleDKG, "BadGuy").withArgs(0);
                     });
+
+                    describe("when accused node sent preResponse", () => {
+                        fastBeforeEach(async () => {
+                            await skaleDKG.connect(validators[0].nodeAddress).preResponse(
+                                stringKeccak256(schainName),
+                                0,
+                                verificationVectors[indexes[0]],
+                                verificationVectorMultiplication[indexes[0]],
+                                encryptedSecretKeyContributions[indexes[0]]
+                            );
+                            // free node 2 replaces the node found guilty
+                            await nodes.createNode(validators[0].nodeAddress.address,
+                                {
+                                    port: 8545,
+                                    nonce: 0,
+                                    ip: "0x7f000003",
+                                    publicIp: "0x7f000003",
+                                    publicKey: validatorsPublicKey[0],
+                                    name: "d203",
+                                    domainName: "some.domain.name"
+                                });
+                        });
+
+                        it("should allow preResponse in channel reopened after response", async () => {
+                            const schainHash = stringKeccak256(schainName);
+                            const response = await skaleDKG.connect(validators[0].nodeAddress).response(
+                                schainHash,
+                                0,
+                                secretNumbers[indexes[0]],
+                                multipliedShares[indexes[0]]
+                            );
+                            await response.should.emit(skaleDKG, "BadGuy").withArgs(1);
+                            await response.should.emit(skaleDKG, "NewGuy").withArgs(2);
+                            (await skaleDKG.complaints(schainHash))
+                                .should.be.deep.equal(openedChannelComplaint);
+
+                            const rotation = await nodeRotation.getRotation(schainHash);
+                            await skaleDKG.connect(validators[0].nodeAddress).broadcast(
+                                schainHash,
+                                0,
+                                verificationVectors[indexes[0]],
+                                encryptedSecretKeyContributions[indexes[0]],
+                                rotation.rotationCounter
+                            );
+                            await skaleDKG.connect(validators[0].nodeAddress).broadcast(
+                                schainHash,
+                                2,
+                                verificationVectors[indexes[1]],
+                                encryptedSecretKeyContributions[indexes[1]],
+                                rotation.rotationCounter
+                            );
+                            await skaleDKG.connect(validators[0].nodeAddress).complaintBadData(schainHash, 2, 0);
+
+                            (await skaleDKG.connect(validators[0].nodeAddress).isResponsePossible(schainHash, 0))
+                                .should.be.false;
+                            (await skaleDKG.connect(validators[0].nodeAddress).isPreResponsePossible(schainHash, 0))
+                                .should.be.true;
+                        });
+
+                        it("should allow preResponse in channel reopened after missing response", async () => {
+                            const schainHash = stringKeccak256(schainName);
+                            await skipTime(1800);
+                            const complaint = await skaleDKG.connect(validators[1].nodeAddress).complaint(
+                                schainHash,
+                                1,
+                                0
+                            );
+                            await complaint.should.emit(skaleDKG, "BadGuy").withArgs(0);
+                            await complaint.should.emit(skaleDKG, "NewGuy").withArgs(2);
+                            (await skaleDKG.complaints(schainHash))
+                                .should.be.deep.equal(openedChannelComplaint);
+
+                            const rotation = await nodeRotation.getRotation(schainHash);
+                            await skaleDKG.connect(validators[0].nodeAddress).broadcast(
+                                schainHash,
+                                2,
+                                verificationVectors[indexes[0]],
+                                encryptedSecretKeyContributions[indexes[0]],
+                                rotation.rotationCounter
+                            );
+                            await skaleDKG.connect(validators[1].nodeAddress).broadcast(
+                                schainHash,
+                                1,
+                                verificationVectors[indexes[1]],
+                                encryptedSecretKeyContributions[indexes[1]],
+                                rotation.rotationCounter
+                            );
+                            await skaleDKG.connect(validators[1].nodeAddress).complaintBadData(schainHash, 1, 2);
+
+                            (await skaleDKG.connect(validators[0].nodeAddress).isResponsePossible(schainHash, 2))
+                                .should.be.false;
+                            (await skaleDKG.connect(validators[0].nodeAddress).isPreResponsePossible(schainHash, 2))
+                                .should.be.true;
+                        });
+                    });
                 });
             });
 
@@ -1270,10 +1494,15 @@ describe("SkaleDKG", () => {
                         1
                     );
                     res.should.be.false;
-                    await skaleDKG.connect(validators[1].nodeAddress).alright(
-                        stringKeccak256(schainName),
-                        1
-                    ).should.be.eventually.rejectedWith("Node has already sent complaint");
+                    await expect(
+                        skaleDKG.connect(validators[1].nodeAddress).alright(
+                            stringKeccak256(schainName),
+                            1
+                        )
+                    ).to.be.revertedWithCustomError(
+                        await ethers.getContractFactory("SkaleDkgAlright"),
+                        "ComplaintWasSent"
+                    ).withArgs(stringKeccak256(schainName), 1);
                 });
 
                 it("should not send 2 complaints from 1 node", async () => {
@@ -1292,7 +1521,10 @@ describe("SkaleDKG", () => {
                         stringKeccak256(schainName),
                         0,
                         1
-                    )).to.emit(skaleDKG, "ComplaintError").withArgs("First complaint has already been processed");
+                    )).to.be.revertedWithCustomError(
+                        await ethers.getContractFactory("SkaleDkgComplaint"),
+                        "FirstComplaintHasAlreadyBeenProcessed"
+                    ).withArgs(stringKeccak256(schainName));
                 });
 
                 it("should not send 2 complaints from 2 node", async () => {
@@ -1305,7 +1537,10 @@ describe("SkaleDKG", () => {
                         stringKeccak256(schainName),
                         1,
                         0,
-                    )).to.emit(skaleDKG, "ComplaintError").withArgs("First complaint has already been processed");
+                    )).to.be.revertedWithCustomError(
+                        await ethers.getContractFactory("SkaleDkgComplaint"),
+                        "FirstComplaintHasAlreadyBeenProcessed"
+                    ).withArgs(stringKeccak256(schainName));
                 });
 
                 describe("when complaint successfully sent", () => {
@@ -1384,6 +1619,99 @@ describe("SkaleDKG", () => {
                         (await skaleToken.getAndUpdateSlashedAmount.staticCall(validator1.address))
                             .should.be.equal(failedDkgPenalty);
                     });
+                });
+            });
+
+            describe("when node 0 gives node 1 a wrong decryption public key", () => {
+                // Node 0 encrypts node 1's share correctly, but the public key it gives node 1
+                // to decrypt that share is not secretNumber·G. Node 1 cannot read its share and
+                // complains. Node 0 still answers the complaint correctly, so the contract must
+                // also check that node 1 was given the right key, or it punishes node 1.
+                const broadcastAndRespond = async (
+                    contributions: {share: string, publicKey: [string, string]}[],
+                    secretNumber: string
+                ) => {
+                    const rotation = await nodeRotation.getRotation(stringKeccak256(schainName));
+                    await skaleDKG.connect(validators[0].nodeAddress).broadcast(
+                        stringKeccak256(schainName),
+                        0,
+                        verificationVectors[indexes[0]],
+                        contributions,
+                        rotation.rotationCounter
+                    );
+                    await skaleDKG.connect(validators[1].nodeAddress).broadcast(
+                        stringKeccak256(schainName),
+                        1,
+                        verificationVectors[indexes[1]],
+                        encryptedSecretKeyContributions[indexes[1]],
+                        rotation.rotationCounter
+                    );
+                    await skaleDKG.connect(validators[1].nodeAddress).complaintBadData(
+                        stringKeccak256(schainName),
+                        1,
+                        0
+                    );
+                    await skaleDKG.connect(validators[0].nodeAddress).preResponse(
+                        stringKeccak256(schainName),
+                        0,
+                        verificationVectors[indexes[0]],
+                        verificationVectorMultiplication[indexes[0]],
+                        contributions
+                    );
+                    return skaleDKG.connect(validators[0].nodeAddress).response(
+                        stringKeccak256(schainName),
+                        0,
+                        secretNumber,
+                        multipliedShares[indexes[0]]
+                    );
+                };
+
+                it("should slash the sender when the public key is not secretNumber·G", async () => {
+                    const contributions = [
+                        encryptedSecretKeyContributions[indexes[0]][0],
+                        {
+                            // the share is encrypted with secretNumber, the public key is another point
+                            share: encryptedSecretKeyContributions[indexes[0]][1].share,
+                            publicKey: encryptedSecretKeyContributions[indexes[1]][0].publicKey
+                        }
+                    ];
+                    const response = await broadcastAndRespond(contributions, secretNumbers[indexes[0]]);
+                    await expect(response).to.emit(skaleDKG, "BadGuy").withArgs(0);
+                });
+
+                it("should slash the sender when it uses 0 as secretNumber", async () => {
+                    // ECDH maps 0 to (0, 0), and (0, 0) is not a point node 1 can decrypt with.
+                    // Re-encrypt node 1's share with the key the contract derives from 0.
+                    const secp256k1 = new ec("secp256k1");
+                    const node1PublicKey = secp256k1.keyFromPublic({
+                        x: ethers.hexlify(validatorsPublicKey[indexes[1]][0]).slice(2),
+                        y: ethers.hexlify(validatorsPublicKey[indexes[1]][1]).slice(2)
+                    }).getPublic();
+                    const sharedX = secp256k1
+                        .keyFromPrivate(BigInt(secretNumbers[indexes[0]]).toString(16), "hex")
+                        .derive(node1PublicKey);
+                    const honestKey = ethers.sha256(ethers.toBeHex(BigInt(`0x${sharedX.toString(16)}`), 32));
+                    const zeroKey = ethers.sha256(ethers.ZeroHash);
+                    const share = ethers.toBeHex(
+                        BigInt(encryptedSecretKeyContributions[indexes[0]][1].share) ^
+                            BigInt(honestKey) ^
+                            BigInt(zeroKey),
+                        32
+                    );
+                    const contributions = [
+                        encryptedSecretKeyContributions[indexes[0]][0],
+                        {share, publicKey: [ethers.ZeroHash, ethers.ZeroHash] as [string, string]}
+                    ];
+                    const response = await broadcastAndRespond(contributions, "0");
+                    await expect(response).to.emit(skaleDKG, "BadGuy").withArgs(0);
+                });
+
+                it("should slash the complainer when the public key is correct", async () => {
+                    const response = await broadcastAndRespond(
+                        encryptedSecretKeyContributions[indexes[0]],
+                        secretNumbers[indexes[0]]
+                    );
+                    await expect(response).to.emit(skaleDKG, "BadGuy").withArgs(1);
                 });
             });
         });
@@ -1513,13 +1841,12 @@ describe("SkaleDKG", () => {
 
             rotCounter = await nodeRotation.getRotation(stringKeccak256(schainName));
             assert.equal(rotCounter.rotationCounter.toString(), "1");
-            const complaint = await skaleDKG.connect(validators[0].nodeAddress).complaint(
+            await expect(skaleDKG.connect(validators[0].nodeAddress).complaint(
                 stringKeccak256(schainName),
                 2,
                 0
-            );
-            await expect(complaint).to.emit(skaleDKG, "ComplaintError").withArgs("Node is not in this group");
-            await reimbursed(complaint, "Complaint");
+            )).to.be.revertedWithCustomError(skaleDKG, "NodeIsNotInGroup")
+                .withArgs(stringKeccak256(schainName), 0);
             let res = await skaleDKG.connect(validators[0].nodeAddress).isBroadcastPossible(
                 stringKeccak256(schainName),
                 2
@@ -1804,6 +2131,53 @@ describe("SkaleDKG", () => {
                         }
                     );
                 }
+            });
+
+            it("should reject preResponse with re-cut broadcasted data", async () => {
+                const schainHash = stringKeccak256("New16NodeSchain");
+                await schains.addSchain(
+                    validator1.address,
+                    await schains.getSchainPrice(3, 5),
+                    ethers.AbiCoder.defaultAbiCoder().encode(
+                        [schainParametersType],
+                        [{
+                            lifetime: 5,
+                            typeOfSchain: SchainType.LARGE,
+                            nonce: 0,
+                            name: "New16NodeSchain",
+                            originator: ethers.ZeroAddress,
+                            options: []
+                        }]
+                    ));
+                await wallets.connect(owner).rechargeSchainWallet(schainHash, {value: 1e20.toString()});
+                const rotation = await nodeRotation.getRotation(schainHash);
+                for (let i = 0; i < 16; i++) {
+                    await skaleDKG.connect(validators[i === 1 ? 1 : 0].nodeAddress).broadcast(
+                        schainHash,
+                        i,
+                        verificationVector16,
+                        secretKeyContributions16,
+                        rotation.rotationCounter
+                    );
+                }
+                const [complaintNode, accusedNode] = [...await schainsInternal.getNodesInGroup(schainHash)];
+                await skaleDKG.connect(validators[complaintNode === 1n ? 1 : 0].nodeAddress).complaintBadData(
+                    schainHash,
+                    complaintNode,
+                    accusedNode
+                );
+
+                // the accuser is at group index 0, so the multiplied verification vector equals the vector
+                const {shares, vector} = reCut(3);
+                const skaleDkgPreResponse = await ethers.getContractFactory("SkaleDkgPreResponse");
+                await expect(skaleDKG.connect(validators[accusedNode === 1n ? 1 : 0].nodeAddress).preResponse(
+                    schainHash,
+                    accusedNode,
+                    vector,
+                    vector,
+                    shares
+                )).to.be.revertedWithCustomError(skaleDkgPreResponse, "BroadcastedDataIsNotCorrect")
+                    .withArgs(schainHash);
             });
 
             it("16 nodes schain test", async () => {
@@ -2204,33 +2578,44 @@ describe("SkaleDKG", () => {
                     complaintNode,
                     accusedNode
                 );
-                const complaint = await skaleDKG.connect(validators[indexToSend].nodeAddress).complaint(
+                await expect(skaleDKG.connect(validators[indexToSend].nodeAddress).complaint(
                     stringKeccak256("New16NodeSchain"),
                     complaintNode,
                     someNode
-                );
-                await expect(complaint).to.emit(skaleDKG, "ComplaintError").withArgs("One complaint is already sent");
-                await reimbursed(complaint);
+                )).to.be.revertedWithCustomError(
+                    await ethers.getContractFactory("SkaleDkgComplaint"),
+                    "ComplaintIsAlreadySent"
+                ).withArgs(stringKeccak256("New16NodeSchain"), accusedNode);
 
                 if (accusedNode === 1n) {
                     indexToSend = 1;
                 } else {
                     indexToSend = 0;
                 }
-                await skaleDKG.connect(validators[indexToSend].nodeAddress).preResponse(
-                    stringKeccak256("New16NodeSchain"),
-                    accusedNode,
-                    verificationVectorNew,
-                    verificationVectorMultiplication[indexes[indexToSend]],
-                    secretKeyContributions
-                ).should.be.eventually.rejectedWith("Incorrect length of multiplied verification vector");
-                await skaleDKG.connect(validators[indexToSend].nodeAddress).preResponse(
-                    stringKeccak256("New16NodeSchain"),
-                    accusedNode,
-                    verificationVectorNew,
-                    badVerificationVectorMultiplicationNew,
-                    secretKeyContributions
-                ).should.be.eventually.rejectedWith("Multiplied verification vector is incorrect");
+                await expect(
+                    skaleDKG.connect(validators[indexToSend].nodeAddress).preResponse(
+                        stringKeccak256("New16NodeSchain"),
+                        accusedNode,
+                        verificationVectorNew,
+                        verificationVectorMultiplication[indexes[indexToSend]],
+                        secretKeyContributions
+                    )
+                ).to.be.revertedWithCustomError(
+                    await ethers.getContractFactory("SkaleDkgPreResponse"),
+                    "IncorrectLengthOfMultipliedVerificationVector"
+                ).withArgs(stringKeccak256("New16NodeSchain"));
+                await expect(
+                    skaleDKG.connect(validators[indexToSend].nodeAddress).preResponse(
+                        stringKeccak256("New16NodeSchain"),
+                        accusedNode,
+                        verificationVectorNew,
+                        badVerificationVectorMultiplicationNew,
+                        secretKeyContributions
+                    )
+                ).to.be.revertedWithCustomError(
+                    await ethers.getContractFactory("SkaleDkgPreResponse"),
+                    "MultipliedVerificationVectorIsNotCorrect"
+                ).withArgs(stringKeccak256("New16NodeSchain"));
                 const resPreResp = await (await skaleDKG.connect(validators[indexToSend].nodeAddress).preResponse(
                     stringKeccak256("New16NodeSchain"),
                     accusedNode,
@@ -2312,12 +2697,12 @@ describe("SkaleDKG", () => {
                     )
                 );
 
-                const complaint = await skaleDKG.connect(validators[0].nodeAddress).complaint(
+                await expect(skaleDKG.connect(validators[0].nodeAddress).complaint(
                     stringKeccak256("New16NodeSchain"),
                     8,
                     accusedNode
-                );
-                await expect(complaint).to.emit(skaleDKG, "ComplaintError").withArgs("Group is not created");
+                )).to.be.revertedWithCustomError(skaleDKG, "GroupIsNotCreated")
+                    .withArgs(stringKeccak256("New16NodeSchain"));
                 await skaleManager.connect(validator1).deleteSchain("New16NodeSchain");
             });
 
@@ -2384,13 +2769,12 @@ describe("SkaleDKG", () => {
                 // The node is still a part of schain because can't be replaced
                 space.freeSpace.should.be.equal(0);
 
-                const complaint = await skaleDKG.connect(validators[0].nodeAddress).complaint(
+                await expect(skaleDKG.connect(validators[0].nodeAddress).complaint(
                     stringKeccak256("New16NodeSchain"),
                     8,
                     accusedNode
-                );
-                await expect(complaint).to.emit(skaleDKG, "ComplaintError").withArgs("Group is not created");
-                await reimbursed(complaint);
+                )).to.be.revertedWithCustomError(skaleDKG, "GroupIsNotCreated")
+                    .withArgs(stringKeccak256("New16NodeSchain"));
 
                 await nodes.createNode(validators[0].nodeAddress.address,
                     {
@@ -2516,13 +2900,12 @@ describe("SkaleDKG", () => {
                     )
                 );
 
-                const complaint = await skaleDKG.connect(validators[0].nodeAddress).complaint(
+                await expect(skaleDKG.connect(validators[0].nodeAddress).complaint(
                     stringKeccak256("New16NodeSchain"),
                     8,
                     accusedNode
-                );
-                await expect(complaint).to.emit(skaleDKG, "ComplaintError").withArgs("Group is not created");
-                await reimbursed(complaint);
+                )).to.be.revertedWithCustomError(skaleDKG, "GroupIsNotCreated")
+                    .withArgs(stringKeccak256("New16NodeSchain"));
                 // await nodes.createNode(validators[0].nodeAddress.address,
                 //     {
                 //         port: 8545,
